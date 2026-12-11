@@ -221,7 +221,12 @@ def parse_args():
 
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
-    return p.parse_args()
+    p.add_argument("--max-steps", type=int, default=None,
+                   help="Absolute optimizer-update cap; keep the original training schedule")
+    args = p.parse_args()
+    if args.max_steps is not None and args.max_steps <= 0:
+        p.error("--max-steps must be a positive integer")
+    return args
 
 
 def choose_device(spec: str) -> torch.device:
@@ -756,13 +761,14 @@ def main():
         del ckpt
         print(f"resumed from {args.resume} at optimizer step {start_step}")
 
+    stop_step = total_steps if args.max_steps is None else min(args.max_steps, total_steps)
+    if start_step > stop_step:
+        raise ValueError(f"Checkpoint has completed {start_step} updates, beyond the limit of {stop_step}")
+
     model = raw_model
     if args.compile:
         print(f"compiling model with torch.compile(mode={args.compile_mode!r}) ...")
         model = compile_training_model(raw_model, args.compile_mode)
-
-    if start_step > total_steps:
-        raise ValueError("Checkpoint is already beyond the final update")
 
     raw_model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -777,7 +783,16 @@ def main():
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 model_config=asdict(cfg), schedule=schedule)
 
-    for step in range(start_step, total_steps):
+    def validate_at(completed_steps):
+        # Avoid compiling a second train/eval graph and a partial-batch graph.
+        val_loss = evaluate(raw_model, val_loader, args.eval_sequences, device, dtype)
+        perplexity = math.exp(min(val_loss, 20))
+        print(f"  validation L2 loss: {val_loss:.4f} | ppl {perplexity:.2f}")
+        log_metrics(args.out_dir, "validation", step=completed_steps,
+                    tokens=completed_steps * tokens_per_step, loss=val_loss,
+                    perplexity=perplexity, sequences=args.eval_sequences, full_vocabulary=True)
+
+    for step in range(start_step, stop_step):
         lr_stage = "stable" if step < stage1_steps else "decay"
         if step < mix_start_steps:
             data_stage = "L2"
@@ -890,14 +905,8 @@ def main():
             window_tokens = 0
             window_start = time.perf_counter()
 
-        if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == total_steps:
-            # Avoid compiling a second train/eval graph and a partial-batch graph.
-            val_loss = evaluate(raw_model, val_loader, args.eval_sequences, device, dtype)
-            print(f"  validation L2 loss: {val_loss:.4f} | ppl {math.exp(min(val_loss, 20)):.2f}")
-            log_metrics(args.out_dir, "validation", step=step + 1,
-                        tokens=(step + 1) * tokens_per_step, loss=val_loss,
-                        perplexity=math.exp(min(val_loss, 20)),
-                        sequences=args.eval_sequences, full_vocabulary=True)
+        if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == stop_step:
+            validate_at(step + 1)
 
         if step + 1 == mix_start_steps and mix_start_steps < stage1_steps:
             branch_path = args.out_dir / "mix_start.pt"
@@ -930,12 +939,15 @@ def main():
             )
             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
 
+    partial = stop_step < total_steps
+    if partial and start_step == stop_step:
+        validate_at(stop_step)
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
-    final_path = args.out_dir / "final_l3_mix.pt"
-    save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)
+    final_path = args.out_dir / ("pilot_final.pt" if partial else "final_l3_mix.pt")
+    save_checkpoint(final_path, raw_model, optimizer, stop_step - 1, states, args, schedule, scaler)
     print(f"saved {final_path}")
-    log_metrics(args.out_dir, "complete", step=total_steps,
-                tokens=total_steps * tokens_per_step, checkpoint=str(final_path))
+    log_metrics(args.out_dir, "complete", step=stop_step,
+                tokens=stop_step * tokens_per_step, checkpoint=str(final_path))
 
 
 if __name__ == "__main__":

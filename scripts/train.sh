@@ -34,6 +34,17 @@ if (( ! resume )) && [[ -e "$out_dir/metrics.jsonl" || -e "$out_dir/latest.pt" ]
   echo "Output directory already contains training. Use OUT_DIR for a fresh run or --resume PATH." >&2
   exit 1
 fi
+if [[ -n "${MAX_STEPS:-}" ]]; then
+  if [[ ! "$MAX_STEPS" =~ ^[0-9]*[1-9][0-9]*$ ]]; then
+    echo "MAX_STEPS must be a positive integer." >&2
+    exit 2
+  fi
+  if [[ ! -f "$data_dir/metadata.json" ]]; then
+    echo "Pilot requires already prepared data: $data_dir/metadata.json" >&2
+    exit 1
+  fi
+  set -- "$@" --max-steps "$MAX_STEPS"
+fi
 trap 'code=$?; if (( code != 0 )); then printf "failed (exit %s)\n" "$code" >"$out_dir/status"; fi' EXIT
 
 for reference in baselines/validation/val_l2.bin baselines/validation/tokenizer.json; do
@@ -63,7 +74,7 @@ printf '%s\n' training >"$out_dir/status"
   --stage1-tokens "$stage1_tokens" --decay-tokens "$decay_tokens" \
   --mix-start-tokens "$mix_start_tokens" \
   --micro-batch 20 --grad-accum 4 --seq-len 2048 \
-  --lr 6e-4 --muon-lr 8e-4 --warmup-tokens "$warmup_tokens" \
+  --lr 6e-4 --muon-lr "${MUON_LR:-8e-4}" --warmup-tokens "$warmup_tokens" \
   --attn flash --loss-backend liger --dtype bf16 \
   --sampled-softmax pr360 --full-softmax-at-decay \
   --compile --compile-mode max-autotune-no-cudagraphs \
